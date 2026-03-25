@@ -2,7 +2,7 @@
 
 Detecting subtle graph changes via spectral statistics.
 
-This is an ambitious student-style research codebase for **Track A (node-aligned)** change detection: given two graphs on the same vertex set, decide whether the generating mechanism changed.
+This is a codebase for **Track A (node-aligned)** change detection: given two graphs on the same vertex set, decide whether the generating mechanism changed.
 
 ## What is this?
 
