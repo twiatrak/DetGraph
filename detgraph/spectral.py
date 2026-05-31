@@ -8,6 +8,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from .graphs import normalized_laplacian
+from .util import rng_from_seed
 
 
 WhichMatrix = Literal["adjacency", "normlap"]
@@ -127,7 +128,7 @@ def heat_trace(
     l = normalized_laplacian(a).astype(float)
     n = l.shape[0]
 
-    rng = np.random.default_rng(seed)
+    rng = rng_from_seed(seed)
     # Rademacher vectors
     z = rng.choice([-1.0, 1.0], size=(n, hutch))
     y = spla.expm_multiply((-t) * l, z)

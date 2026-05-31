@@ -1,20 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Iterable, Optional
 
 import numpy as np
 import scipy.sparse as sp
 
 from .util import rng_from_seed
-
-
-def _symmetrize_upper(upper: sp.spmatrix, n: int) -> sp.csr_matrix:
-    upper = upper.tocsr()
-    a = upper + upper.T
-    a.setdiag(0)
-    a.eliminate_zeros()
-    return a.tocsr()
 
 
 def er_graph(n: int, p: float, seed: Optional[int] = None) -> sp.csr_matrix:

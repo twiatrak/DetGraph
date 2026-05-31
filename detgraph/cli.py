@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
@@ -11,6 +10,7 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from sklearn.metrics import roc_auc_score, average_precision_score
 
 from .graphs import (
     er_graph,
@@ -23,8 +23,8 @@ from .graphs import (
 )
 from .localization import embedding_drift_scores
 from .stats import compute_statistic, ALL_STATS
-from .calibration import build_null
-from .eval import summarize_result
+from .calibration import build_null, p_value_from_null
+from .eval import auc_from_scores, summarize_result
 from .util import artifact_path
 
 
@@ -134,8 +134,6 @@ def cmd_localize(args: argparse.Namespace) -> int:
     score_deg = np.abs(degrees(g1) - degrees(g0))
 
     # Compute node-level AUCs (higher score => more likely changed)
-    from sklearn.metrics import roc_auc_score, average_precision_score
-
     auc_embed = float(roc_auc_score(y, score_embed))
     ap_embed = float(average_precision_score(y, score_embed))
     auc_deg = float(roc_auc_score(y, score_deg))
@@ -170,8 +168,6 @@ def cmd_localize_sbmflip(args: argparse.Namespace) -> int:
     y = flip_mask.astype(int)
     score_embed = embedding_drift_scores(g0, g1, k=args.k, which_matrix=args.which_matrix)
     score_deg = np.abs(degrees(g1) - degrees(g0))
-
-    from sklearn.metrics import roc_auc_score, average_precision_score
 
     auc_embed = float(roc_auc_score(y, score_embed))
     ap_embed = float(average_precision_score(y, score_embed))
@@ -352,7 +348,7 @@ def cmd_pvalue(args: argparse.Namespace) -> int:
         dtype=float,
     )
 
-    p = (np.sum(null_stats >= observed) + 1.0) / (len(null_stats) + 1.0)
+    p = p_value_from_null(null_stats, observed)
     print(f"observed={observed:.6g}  p={p:.6g}  calibration={args.calibration}")
     return 0
 
@@ -377,6 +373,49 @@ def _normalize_csv_name(name: str) -> str:
     return n if n.lower().endswith(".csv") else f"{n}.csv"
 
 
+def _simulate_sbm_constdens(
+    n: int,
+    rng: np.random.Generator,
+    p_in0: float,
+    p_out0: float,
+    p_in1: float,
+    p_out1: float,
+    reps: int,
+    stat: str,
+    k: int,
+    which_matrix: str,
+    t: float,
+    hutch: int,
+    alpha: float,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Run null/alt SBM simulation, return (null_scores, alt_scores, auc, power)."""
+    null_scores_list: list[float] = []
+    alt_scores_list: list[float] = []
+    sizes = [n // 2, n - n // 2]
+
+    for _ in range(reps):
+        seed0 = int(rng.integers(0, 2**31 - 1))
+        seed1 = int(rng.integers(0, 2**31 - 1))
+
+        a0, _ = sbm_graph(n, sizes=sizes, p_in=p_in0, p_out=p_out0, seed=seed0)
+        a1, _ = sbm_graph(n, sizes=sizes, p_in=p_in0, p_out=p_out0, seed=seed1)
+        null_scores_list.append(
+            compute_statistic(a0, a1, stat, k=k, which_matrix=which_matrix, t=t, hutch=hutch)
+        )
+
+        g1, _ = sbm_graph(n, sizes=sizes, p_in=p_in1, p_out=p_out1, seed=seed1)
+        alt_scores_list.append(
+            compute_statistic(a0, g1, stat, k=k, which_matrix=which_matrix, t=t, hutch=hutch)
+        )
+
+    null_scores = np.asarray(null_scores_list, dtype=float)
+    alt_scores = np.asarray(alt_scores_list, dtype=float)
+    auc = auc_from_scores(null_scores, alt_scores)
+    thr = float(np.quantile(null_scores, 1.0 - alpha))
+    power = float(np.mean(alt_scores >= thr))
+    return null_scores, alt_scores, auc, power
+
+
 def cmd_sbm_sweep(args: argparse.Namespace) -> int:
     """Sweep SBM shifts while keeping expected density fixed.
 
@@ -397,35 +436,10 @@ def cmd_sbm_sweep(args: argparse.Namespace) -> int:
         if not (0.0 <= p_in1 <= 1.0 and 0.0 <= p_out1 <= 1.0):
             continue
 
-        null_scores = []
-        alt_scores = []
-
-        for r in range(args.reps):
-            seed0 = int(rng.integers(0, 2**31 - 1))
-            seed1 = int(rng.integers(0, 2**31 - 1))
-
-            # Null: same params in both snapshots
-            a0, _ = sbm_graph(args.n, sizes=[args.n // 2, args.n - args.n // 2], p_in=args.p_in0, p_out=args.p_out0, seed=seed0)
-            a1, _ = sbm_graph(args.n, sizes=[args.n // 2, args.n - args.n // 2], p_in=args.p_in0, p_out=args.p_out0, seed=seed1)
-            null_scores.append(
-                compute_statistic(a0, a1, args.stat, k=args.k, which_matrix=args.which_matrix, t=args.t, hutch=args.hutch)
-            )
-
-            # Alt: snapshot 1 has shifted SBM params
-            g0, _ = sbm_graph(args.n, sizes=[args.n // 2, args.n - args.n // 2], p_in=args.p_in0, p_out=args.p_out0, seed=seed0)
-            g1, _ = sbm_graph(args.n, sizes=[args.n // 2, args.n - args.n // 2], p_in=p_in1, p_out=p_out1, seed=seed1)
-            alt_scores.append(
-                compute_statistic(g0, g1, args.stat, k=args.k, which_matrix=args.which_matrix, t=args.t, hutch=args.hutch)
-            )
-
-        null_scores = np.asarray(null_scores, dtype=float)
-        alt_scores = np.asarray(alt_scores, dtype=float)
-        res = summarize_result(null_scores, alt_scores, meta={"delta": float(delta), **vars(args)})
-
-        # Approximate power at level alpha by thresholding with the empirical null
-        # (this is not a per-instance calibrated test; it’s a quick regime-map metric).
-        thr = float(np.quantile(null_scores, 1.0 - args.alpha))
-        power = float(np.mean(alt_scores >= thr))
+        _, _, auc, power = _simulate_sbm_constdens(
+            args.n, rng, args.p_in0, args.p_out0, p_in1, p_out1,
+            args.reps, args.stat, args.k, args.which_matrix, args.t, args.hutch, args.alpha,
+        )
 
         rows.append(
             {
@@ -442,13 +456,13 @@ def cmd_sbm_sweep(args: argparse.Namespace) -> int:
                 "hutch": int(args.hutch),
                 "reps": int(args.reps),
                 "alpha": float(args.alpha),
-                "auc": float(res.auc),
-                "power": float(power),
+                "auc": auc,
+                "power": power,
             }
         )
 
         if getattr(args, "verbose", False):
-            print(f"delta={delta:.4g} auc={res.auc:.3f} power@{args.alpha:.3g}={power:.3f}")
+            print(f"delta={delta:.4g} auc={auc:.3f} power@{args.alpha:.3g}={power:.3f}")
 
     out = pd.DataFrame(rows)
     fname = (
@@ -475,61 +489,39 @@ def cmd_sbm_grid(args: argparse.Namespace) -> int:
 
     rows: list[dict] = []
     for n in ns:
-        sub_args = argparse.Namespace(**{**vars(args), "n": int(n)})
-        # Reuse the same logic as cmd_sbm_sweep by calling it in-memory.
-        # (Keep it simple and explicit to avoid refactoring the whole file.)
         rng = np.random.default_rng(int(args.seed) + int(n))
         for delta in deltas:
-            p_in1 = float(sub_args.p_in0) + float(delta)
-            p_out1 = float(sub_args.p_out0) - float(delta)
+            p_in1 = float(args.p_in0) + float(delta)
+            p_out1 = float(args.p_out0) - float(delta)
             if not (0.0 <= p_in1 <= 1.0 and 0.0 <= p_out1 <= 1.0):
                 continue
 
-            null_scores = []
-            alt_scores = []
-
-            for _ in range(int(sub_args.reps)):
-                seed0 = int(rng.integers(0, 2**31 - 1))
-                seed1 = int(rng.integers(0, 2**31 - 1))
-
-                a0, _ = sbm_graph(n, sizes=[n // 2, n - n // 2], p_in=sub_args.p_in0, p_out=sub_args.p_out0, seed=seed0)
-                a1, _ = sbm_graph(n, sizes=[n // 2, n - n // 2], p_in=sub_args.p_in0, p_out=sub_args.p_out0, seed=seed1)
-                null_scores.append(
-                    compute_statistic(a0, a1, sub_args.stat, k=sub_args.k, which_matrix=sub_args.which_matrix, t=sub_args.t, hutch=sub_args.hutch)
-                )
-
-                g0, _ = sbm_graph(n, sizes=[n // 2, n - n // 2], p_in=sub_args.p_in0, p_out=sub_args.p_out0, seed=seed0)
-                g1, _ = sbm_graph(n, sizes=[n // 2, n - n // 2], p_in=p_in1, p_out=p_out1, seed=seed1)
-                alt_scores.append(
-                    compute_statistic(g0, g1, sub_args.stat, k=sub_args.k, which_matrix=sub_args.which_matrix, t=sub_args.t, hutch=sub_args.hutch)
-                )
-
-            null_scores = np.asarray(null_scores, dtype=float)
-            alt_scores = np.asarray(alt_scores, dtype=float)
-            res = summarize_result(null_scores, alt_scores, meta={"n": n, "delta": float(delta), **vars(sub_args)})
-            thr = float(np.quantile(null_scores, 1.0 - float(sub_args.alpha)))
-            power = float(np.mean(alt_scores >= thr))
+            _, _, auc, power = _simulate_sbm_constdens(
+                n, rng, args.p_in0, args.p_out0, p_in1, p_out1,
+                int(args.reps), args.stat, args.k, args.which_matrix,
+                args.t, args.hutch, float(args.alpha),
+            )
 
             rows.append(
                 {
                     "n": int(n),
-                    "p_in0": float(sub_args.p_in0),
-                    "p_out0": float(sub_args.p_out0),
+                    "p_in0": float(args.p_in0),
+                    "p_out0": float(args.p_out0),
                     "delta": float(delta),
                     "p_in1": float(p_in1),
                     "p_out1": float(p_out1),
-                    "stat": str(sub_args.stat),
-                    "k": int(sub_args.k),
-                    "which_matrix": str(sub_args.which_matrix),
-                    "reps": int(sub_args.reps),
-                    "alpha": float(sub_args.alpha),
-                    "auc": float(res.auc),
-                    "power": float(power),
+                    "stat": str(args.stat),
+                    "k": int(args.k),
+                    "which_matrix": str(args.which_matrix),
+                    "reps": int(args.reps),
+                    "alpha": float(args.alpha),
+                    "auc": auc,
+                    "power": power,
                 }
             )
 
             if getattr(args, "verbose", False):
-                print(f"n={n} delta={delta:.4g} auc={res.auc:.3f} power@{float(sub_args.alpha):.3g}={power:.3f}")
+                print(f"n={n} delta={delta:.4g} auc={auc:.3f} power@{float(args.alpha):.3g}={power:.3f}")
 
     out = pd.DataFrame(rows)
     root = getattr(args, "root", "artifacts")
